@@ -1,0 +1,109 @@
+name: Build and publish develop snapshot
+
+on:
+  push:
+    branches: ['develop']
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: Install test dependencies
+        run: pip install -r requirements/test.txt
+
+      - name: Run unit tests
+        env:
+          FLASK_APP: run.py
+          FLASK_CONFIG: testing
+          SECRET_KEY: ci-test-secret-key-not-for-production
+        run: flask test --unit
+
+      - name: Run integration tests with coverage
+        env:
+          FLASK_APP: run.py
+          FLASK_CONFIG: testing
+          SECRET_KEY: ci-test-secret-key-not-for-production
+        run: flask test --integration --coverage
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-report
+          path: coverage.xml
+
+  build-snapshot:
+    runs-on: ubuntu-latest
+    needs: test
+    permissions:
+      contents: read    # snapshot builds never push a git tag
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # fetch full history so all tags are available
+
+      - name: Calculate snapshot version
+        id: version
+        run: |
+          # Find the latest released semver tag — snapshot previews the NEXT patch
+          LATEST_TAG=$(git tag --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1)
+
+          if [ -z "$LATEST_TAG" ]; then
+            NEXT_VERSION="0.0.1"
+          else
+            VERSION="${LATEST_TAG#v}"
+            MAJOR=$(echo "$VERSION" | cut -d. -f1)
+            MINOR=$(echo "$VERSION" | cut -d. -f2)
+            PATCH=$(echo "$VERSION" | cut -d. -f3)
+            PATCH=$((PATCH + 1))
+            NEXT_VERSION="${MAJOR}.${MINOR}.${PATCH}"
+          fi
+
+          SNAPSHOT_VERSION="${NEXT_VERSION}-snapshot"
+
+          echo "SNAPSHOT_VERSION=${SNAPSHOT_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Snapshot version: ${SNAPSHOT_VERSION}"
+          # Note: no git tag is created — the version counter is not consumed
+
+      - name: Log in to the Container registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=${{ steps.version.outputs.SNAPSHOT_VERSION }}
+            type=raw,value=develop
+
+      - name: Build and push snapshot Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
